@@ -8,7 +8,7 @@
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Stdout, Write, stdin, stdout};
+use std::io::{BufReader, BufWriter, Read, Write, stdin};
 use std::path::Path;
 use uucore::display::Quotable;
 use uucore::error::{FromIo, UResult, USimpleError};
@@ -203,7 +203,7 @@ impl FmtOptions {
 fn process_file(
     file_name: &OsString,
     fmt_opts: &FmtOptions,
-    ostream: &mut BufWriter<Stdout>,
+    ostream: &mut BufWriter<Box<dyn Write>>,
 ) -> UResult<()> {
     let mut fp = FileOrStdReader::new(if file_name == "-" {
         Box::new(stdin())
@@ -252,22 +252,22 @@ fn process_file(
             Err(parasplit::ParagraphStreamError::NoFormatLine(nfl)) => {
                 ostream
                     .write_all(&nfl.line)
-                    .map_err_context(|| translate!("fmt-error-failed-to-write-output"))?;
+                    .map_err_context(|| translate!("fmt-error-write-error"))?;
                 if nfl.newline {
                     ostream
                         .write_all(b"\n")
-                        .map_err_context(|| translate!("fmt-error-failed-to-write-output"))?;
+                        .map_err_context(|| translate!("fmt-error-write-error"))?;
                 }
             }
             Ok(para) => break_lines(&para, fmt_opts, ostream)
-                .map_err_context(|| translate!("fmt-error-failed-to-write-output"))?,
+                .map_err_context(|| translate!("fmt-error-write-error"))?,
         }
     }
 
     // flush the output after each file
     ostream
         .flush()
-        .map_err_context(|| translate!("fmt-error-failed-to-write-output"))?;
+        .map_err_context(|| translate!("fmt-error-write-error"))?;
 
     Ok(())
 }
@@ -411,7 +411,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
 
     let fmt_opts = FmtOptions::from_matches(&matches)?;
 
-    let mut ostream = BufWriter::new(stdout());
+    let mut ostream = BufWriter::new(uucore::io::stdout_line());
 
     for file_name in &files {
         process_file(file_name, &fmt_opts, &mut ostream)?;

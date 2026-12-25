@@ -8,7 +8,8 @@
 use rstest::rstest;
 #[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStringExt;
-use uutests::{at_and_ucmd, new_ucmd};
+use uutests::util::TestScenario;
+use uutests::{at_and_ucmd, new_ucmd, util_name};
 
 #[test]
 fn test_invalid_arg() {
@@ -1004,4 +1005,28 @@ fn test_fmt_prefix_non_utf8() {
         .pipe_in(b"\xff a\n\xff b\n".as_slice())
         .succeeds()
         .stdout_only_bytes(b"\xff a b\n");
+}
+
+#[uutests::wasi_ignore(HostPathsNotVisible)]
+#[test]
+#[cfg(target_os = "linux")]
+fn test_fmt_write_error_is_reported() {
+    new_ucmd!()
+        .pipe_in("hello world\n")
+        .set_stdout(std::fs::File::create("/dev/full").unwrap())
+        .fails_with_code(1)
+        .stderr_is("fmt: write error: No space left on device\n");
+}
+
+#[cfg(all(unix, not(wasi_runner), not(target_os = "android")))]
+#[test]
+fn test_fmt_closed_stdout_is_reported() {
+    // Writing to a closed descriptor must be diagnosed, not taken for success.
+    let ts = TestScenario::new(util_name!());
+    ts.fixtures.write("in", "hello world\n");
+    ts.cmd("sh")
+        .args(&["-c", r#""$0" fmt in >&-"#])
+        .arg(&ts.bin_path)
+        .fails_with_code(1)
+        .stderr_is("fmt: write error: Bad file descriptor\n");
 }
