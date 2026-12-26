@@ -894,7 +894,7 @@ fn dd_with_seek_error(scene: &TestScenario, error: &str) -> Option<UCommand> {
 #[rstest]
 #[case("ESPIPE", None)]
 #[case("EIO", Some("Input/output error"))]
-#[case("EINVAL", Some("Invalid input"))]
+#[case("EINVAL", Some("Invalid argument"))]
 #[cfg(target_os = "linux")]
 #[uutests::wasi_ignore(NoSubprocessSpawning)]
 fn test_skip_file_seek_error(

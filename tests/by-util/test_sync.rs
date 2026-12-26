@@ -351,7 +351,7 @@ fn test_sync_data_fifo_fails_immediately() {
         .fails()
         .stderr_contains("error syncing")
         .stderr_contains("test-fifo")
-        .stderr_contains("Invalid input");
+        .stderr_contains("Invalid argument");
 }
 
 #[cfg(not(windows))]

@@ -453,7 +453,9 @@ impl Display for UIoError {
                 // ErrorKind name.
                 AlreadyExists => "File exists",
                 WouldBlock => "Would block",
-                InvalidInput => "Invalid input",
+                // strerror(EINVAL) is "Invalid argument"; "Invalid input" is
+                // the Rust ErrorKind name, which GNU never prints.
+                InvalidInput => "Invalid argument",
                 InvalidData => "Invalid data",
                 TimedOut => "Timed out",
                 WriteZero => "Write zero",
