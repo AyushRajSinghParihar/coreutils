@@ -70,7 +70,8 @@ pub fn uu_app() -> Command {
                 .long(options::IGNORE_INTERRUPTS)
                 .short('i')
                 .help(translate!("tee-help-ignore-interrupts"))
-                .action(ArgAction::SetTrue),
+                .action(ArgAction::SetTrue)
+                .overrides_with(options::IGNORE_INTERRUPTS),
         )
         .arg(
             Arg::new(options::FILE)
@@ -82,7 +83,9 @@ pub fn uu_app() -> Command {
             Arg::new(options::IGNORE_PIPE_ERRORS)
                 .short('p')
                 .help(translate!("tee-help-ignore-pipe-errors"))
-                .action(ArgAction::SetTrue),
+                .action(ArgAction::SetTrue)
+                // -p is --output-error=warn-nopipe, so whichever comes last wins.
+                .overrides_with_all([options::IGNORE_PIPE_ERRORS, options::OUTPUT_ERROR]),
         )
         .arg(
             Arg::new(options::OUTPUT_ERROR)
@@ -90,6 +93,7 @@ pub fn uu_app() -> Command {
                 .require_equals(true)
                 .num_args(0..=1)
                 .default_missing_value("warn-nopipe")
+                .overrides_with_all([options::OUTPUT_ERROR, options::IGNORE_PIPE_ERRORS])
                 .value_parser(ShortcutValueParser::new([
                     PossibleValue::new("warn").help(translate!("tee-help-output-error-warn")),
                     PossibleValue::new("warn-nopipe")

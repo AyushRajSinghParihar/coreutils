@@ -843,3 +843,48 @@ fn test_write_failure_reports_error_and_nonzero_exit() {
 
     assert!(!result.stderr_str().is_empty());
 }
+
+#[test]
+fn test_options_may_be_repeated() {
+    for args in [
+        &["-p", "-p"][..],
+        &["-pp"],
+        &["-i", "-i"],
+        &["--output-error=warn", "--output-error=exit"],
+    ] {
+        new_ucmd!()
+            .args(args)
+            .pipe_in("x")
+            .succeeds()
+            .stdout_is("x");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_last_of_p_and_output_error_wins() {
+    // -p is --output-error=warn-nopipe, so the later of the two decides
+    // whether a closed pipe is an error.
+    for (args, fails) in [
+        (&["-p", "--output-error=warn"][..], true),
+        (&["--output-error=warn", "-p"], false),
+        (&["-p", "--output-error=exit"], true),
+        (&["--output-error=exit", "-p"], false),
+    ] {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        let result = new_ucmd!()
+            .args(args)
+            .set_stdout(write)
+            .ignore_stdin_write_error()
+            .pipe_in("x".repeat(100_000))
+            .run();
+        if fails {
+            result
+                .failure()
+                .stderr_is("tee: 'standard output': Broken pipe\n");
+        } else {
+            result.success().no_stderr();
+        }
+    }
+}
