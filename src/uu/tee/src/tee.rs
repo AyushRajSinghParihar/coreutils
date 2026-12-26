@@ -48,7 +48,6 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     let options = Options {
         append,
         ignore_interrupts,
-        ignore_pipe_errors,
         files,
         output_error,
     };
@@ -88,7 +87,7 @@ fn tee(options: &Options) -> Result<(), ()> {
     let mut output = MultiWriter::new(writers, options.output_error);
 
     #[cfg(target_os = "linux")]
-    if options.ignore_pipe_errors
+    if output.pipe_check
         && !ensure_stdout_not_broken().map_err(|_| ())?
         && output.writers.len() == 1
     {
@@ -138,6 +137,10 @@ struct MultiWriter {
     output_error_mode: Option<OutputErrorMode>,
     ignored_errors: usize,
     aborted: bool,
+    /// A closed pipe is not an error in this mode, so once the reader of
+    /// stdout goes away and nothing else is left to write to, tee is done.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pipe_check: bool,
 }
 
 impl MultiWriter {
@@ -184,7 +187,15 @@ impl MultiWriter {
                     }
                 };
             }
-            while let Ok(s) = uucore::pipes::splice(&input, &pipe_write, MAX_ROOTLESS_PIPE_SIZE) {
+            let stdout_is_fifo = is_fifo(&self.writers[0]);
+            loop {
+                if self.stdout_reader_gone(stdout_is_fifo) {
+                    return Ok(());
+                }
+                let Ok(s) = uucore::pipes::splice(&input, &pipe_write, MAX_ROOTLESS_PIPE_SIZE)
+                else {
+                    break;
+                };
                 if s == 0 {
                     return Ok(());
                 }
@@ -212,7 +223,13 @@ impl MultiWriter {
         // todo: avoid cost by 0-fill keeping throughput
         #[cfg(windows)]
         let mut buf = [0u8; BUF_SIZE];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let stdout_is_fifo = self.writers.first().is_some_and(is_fifo);
         loop {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if self.stdout_reader_gone(stdout_is_fifo) {
+                return Ok(());
+            }
             #[cfg(not(windows))]
             let res = rustix::io::read(input, &mut buf)
                 .map(|f| f.0)
@@ -240,10 +257,44 @@ impl MultiWriter {
 
     fn new(writers: Vec<NamedWriter>, output_error_mode: Option<OutputErrorMode>) -> Self {
         Self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            pipe_check: matches!(
+                output_error_mode,
+                Some(OutputErrorMode::WarnNoPipe | OutputErrorMode::ExitNoPipe)
+            ),
             writers,
             output_error_mode,
             ignored_errors: 0,
             aborted: false,
+        }
+    }
+
+    /// Whether to stop instead of reading more input: true once stdout is all
+    /// that is left to write to and its reader has gone away. Waiting for the
+    /// input to end instead would leave tee hanging on an idle writer.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn stdout_reader_gone(&self, stdout_is_fifo: bool) -> bool {
+        use rustix::event::{PollFd, PollFlags, poll};
+
+        let [only] = self.writers.as_slice() else {
+            return false;
+        };
+        if !self.pipe_check || !stdout_is_fifo || !matches!(only.inner, Writer::Stdout(_)) {
+            return false;
+        }
+        let input = rustix::stdio::stdin();
+        // POLLRDBAND on the write end, like the check made at startup.
+        let mut fds = [
+            PollFd::new(&input, PollFlags::IN),
+            PollFd::new(only, PollFlags::RDBAND),
+        ];
+        loop {
+            match poll(&mut fds, None) {
+                Ok(_) => return fds[1].revents().contains(PollFlags::ERR),
+                Err(rustix::io::Errno::INTR) => {}
+                // Not knowing is no reason to stop; the read reports errors.
+                Err(_) => return false,
+            }
         }
     }
 
@@ -327,4 +378,11 @@ impl rustix::fd::AsFd for NamedWriter {
             Writer::Stdout(s) => s.0,
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_fifo(writer: &NamedWriter) -> bool {
+    rustix::fs::fstat(writer).is_ok_and(|st| {
+        rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Fifo
+    })
 }

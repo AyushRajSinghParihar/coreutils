@@ -655,6 +655,48 @@ mod linux_only {
     }
 
     #[test]
+    fn test_pipe_mode_reader_gone_after_data() {
+        // The reader of stdout goes away after a successful transfer, while
+        // the input stays open but idle: tee has nothing left to do and must
+        // not wait for the input to end.
+        use std::io::{Read, Write};
+        for mode in [
+            "-p",
+            "--output-error=warn-nopipe",
+            "--output-error=exit-nopipe",
+        ] {
+            let (in_read, mut in_write) = std::io::pipe().unwrap();
+            let (mut out_read, out_write) = std::io::pipe().unwrap();
+            in_write.write_all(b"x").unwrap();
+            let child = new_ucmd!()
+                .timeout(Duration::from_secs(5))
+                .arg(mode)
+                .set_stdin(in_read)
+                .set_stdout(out_write)
+                .run_no_wait();
+            let mut byte = [0];
+            out_read.read_exact(&mut byte).unwrap();
+            assert_eq!(&byte, b"x");
+            drop(out_read);
+            // `in_write` is still open here, so only noticing the closed
+            // reader lets tee exit before the timeout.
+            child.wait().unwrap().success().no_stderr();
+            drop(in_write);
+        }
+    }
+
+    #[test]
+    fn test_warn_nopipe_broken_pipe_only() {
+        // The mode, not the -p flag, is what makes a closed pipe no error.
+        new_ucmd!()
+            .timeout(Duration::from_secs(1))
+            .arg("--output-error=warn-nopipe")
+            .set_stdin(make_hanging_read())
+            .set_stdout(make_broken_pipe())
+            .succeeds();
+    }
+
+    #[test]
     fn test_pipe_mode_broken_pipe_file() {
         let (at, mut ucmd) = at_and_ucmd!();
 
