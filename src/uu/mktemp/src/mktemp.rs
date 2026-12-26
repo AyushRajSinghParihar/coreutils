@@ -9,6 +9,8 @@ use clap::builder::{TypedValueParser, ValueParserFactory};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use uucore::display::{Quotable, println_verbatim};
 use uucore::error::{FromIo, UError, UResult, UUsageError};
+#[cfg(all(unix, not(target_os = "redox")))]
+use uucore::safe_traversal::{DirFd, SymlinkBehavior};
 use uucore::translate;
 use uucore::{format_usage, os_str_from_bytes};
 
@@ -385,15 +387,34 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     }
 
     let path = mktemp(&options)?;
+    // Hold on to the directory the entry was made in, so that it is that
+    // entry which gets removed below, even if the directory has been moved
+    // away and something else put at its path in the meantime.
+    #[cfg(all(unix, not(target_os = "redox")))]
+    let parent = (!options.dry_run)
+        .then(|| {
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+            DirFd::open(dir.unwrap_or(Path::new(".")), SymlinkBehavior::Follow).ok()
+        })
+        .flatten();
     if let Err(e) = println_verbatim(&path) {
         // The caller never learns the name, so leaving the file behind would
         // litter the temporary directory with something nothing can clean up.
         if !options.dry_run {
-            let _ = if options.directory {
-                fs::remove_dir(&path)
-            } else {
-                fs::remove_file(&path)
-            };
+            #[cfg(all(unix, not(target_os = "redox")))]
+            let removed = parent
+                .as_ref()
+                .zip(path.file_name())
+                .map(|(dir, name)| dir.unlink_at(name, options.directory));
+            #[cfg(not(all(unix, not(target_os = "redox"))))]
+            let removed = None::<std::io::Result<()>>;
+            if removed.is_none() {
+                let _ = if options.directory {
+                    fs::remove_dir(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+            }
         }
         return Err(e).map_err_context(|| translate!("common-write-error"));
     }

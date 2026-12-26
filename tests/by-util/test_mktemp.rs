@@ -1403,3 +1403,92 @@ fn test_write_error_removes_the_temporary_directory() {
         .collect();
     assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
 }
+
+/// GNU `tests/mktemp/unlink-race.sh`: after a failed write, the entry that
+/// mktemp made is removed, not whatever has been put at its path since.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_write_error_removes_the_entry_it_made() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    // Stop at the failed write, before the entry is removed.
+    let inject = "inject=write,writev:error=ENOSPC:signal=SIGSTOP:when=1";
+    let strace_args = ["--quiet=all", "-e", "fd=1", "-e", inject];
+    if !Command::new("strace")
+        .args(["-o", "/dev/null"])
+        .args(strace_args)
+        .arg("true")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        eprintln!("Skipping: strace fault injection is unavailable");
+        return;
+    }
+
+    for directory in [false, true] {
+        let ts = TestScenario::new(util_name!());
+        let at = &ts.fixtures;
+        at.mkdir("d1");
+        at.mkdir("d2");
+        let option = if directory { &["-d"][..] } else { &[] };
+        // `env echo` is not traced, so writing the pid is not the injected write.
+        let mut child = Command::new("strace")
+            .current_dir(at.as_string())
+            .args(["-o", "trace"])
+            .args(strace_args)
+            .args([
+                "sh",
+                "-c",
+                r#"env echo $$ >pid && exec "$0" mktemp "$@" --tmpdir=d1 tmpXXX"#,
+            ])
+            .arg(&ts.bin_path)
+            .args(option)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(at.file_exists("trace") && at.read("trace").contains("stopped by SIGSTOP")) {
+            assert!(Instant::now() < deadline, "mktemp did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Move the directory away and put another, holding an entry of the
+        // same name, in its place.
+        let name = std::fs::read_dir(at.plus("d1"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+        let name = name.to_str().unwrap();
+        if directory {
+            at.mkdir(format!("d2/{name}"));
+        } else {
+            at.write(&format!("d2/{name}"), "a");
+        }
+        at.rename("d1", "d1.orig");
+        at.symlink_dir("d2", "d1");
+
+        let pid = at.read("pid");
+        Command::new("kill")
+            .args(["-CONT", pid.trim()])
+            .status()
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "mktemp: write error: No space left on device\n"
+        );
+        if directory {
+            assert!(at.dir_exists(&format!("d2/{name}")));
+        } else {
+            assert_eq!(at.read(&format!("d2/{name}")), "a");
+        }
+        assert!(!at.plus(format!("d1.orig/{name}")).exists());
+    }
+}
