@@ -2940,6 +2940,35 @@ fn test_install_non_utf8_paths() {
     ucmd.arg("-D").arg(source_file).arg(&target_path).succeeds();
 }
 
+#[test]
+fn test_install_failed_chown_message() {
+    // Only meaningful when the chown can actually fail.
+    if geteuid().is_root() {
+        return;
+    }
+
+    let scene = TestScenario::new(util_name!());
+    scene.fixtures.touch("src");
+
+    for owner in [&["-o", "root"][..], &["-g", "root"]] {
+        scene
+            .ucmd()
+            .args(owner)
+            .args(&["src", "dst"])
+            .fails_with_code(1)
+            .stderr_is("install: cannot change ownership of 'dst': Operation not permitted\n");
+    }
+
+    // A directory created by -d is reported in GNU's words for it.
+    scene
+        .ucmd()
+        .args(&["-d", "-o", "root", "dir"])
+        .fails_with_code(1)
+        .stderr_is(
+            "install: cannot change owner and permissions of 'dir': Operation not permitted\n",
+        );
+}
+
 /// A failed ownership change must not leave the setuid/setgid mode applied.
 #[test]
 fn test_install_failed_chown_does_not_leave_setuid() {

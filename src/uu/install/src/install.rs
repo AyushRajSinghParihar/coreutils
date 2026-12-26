@@ -28,7 +28,6 @@ use uucore::display::Quotable;
 use uucore::entries::{grp2gid, usr2uid};
 use uucore::error::{FromIo, UError, UResult, UUsageError, strip_errno};
 use uucore::fs::{are_files_identical, dir_strip_dot_for_creation};
-use uucore::perms::{Verbosity, VerbosityLevel, wrap_chown};
 #[cfg(not(target_os = "redox"))]
 use uucore::safe_traversal::{DirFd, FileInfo, SymlinkBehavior, create_dir_all_safe};
 #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
@@ -76,8 +75,11 @@ enum InstallError {
     #[error("{}", translate!("install-error-chmod-failed", "path" => .0.quote()))]
     ChmodFailed(PathBuf),
 
-    #[error("{}", translate!("install-error-chown-failed", "path" => .0.quote(), "error" => .1))]
-    ChownFailed(PathBuf, String),
+    #[error("{}", translate!("install-error-chown-failed", "path" => .0.quote(), "error" => strip_errno(.1)))]
+    ChownFailed(PathBuf, #[source] std::io::Error),
+
+    #[error("{}", translate!("install-error-chown-dir-failed", "path" => .0.quote(), "error" => strip_errno(.1)))]
+    ChownDirFailed(PathBuf, #[source] std::io::Error),
 
     #[error("{}", translate!("install-error-invalid-target", "path" => .0.quote()))]
     InvalidTarget(PathBuf),
@@ -581,7 +583,7 @@ fn directory(paths: &[OsString], b: &Behavior) -> UResult<()> {
         if b.privileged
             && let Err(e) = chown_optional_user_group(path, b)
         {
-            show!(e);
+            show!(InstallError::ChownDirFailed(path.to_path_buf(), e));
             uucore::error::set_exit_code(1);
             continue;
         }
@@ -952,41 +954,16 @@ fn copy_files_into_dir(files: &[PathBuf], target_dir: &Path, b: &Behavior) -> UR
 }
 
 /// Handle ownership changes when -o/--owner or -g/--group flags are used.
-///
-/// Returns a Result type with the Err variant containing the error message.
-///
-/// # Parameters
-///
 /// _path_ must exist.
 ///
-/// # Errors
-///
-/// If the owner or group are invalid or copy system call fails, we print a verbose error and
-/// return an empty error value.
-///
-fn chown_optional_user_group(path: &Path, b: &Behavior) -> UResult<()> {
-    // GNU coreutils doesn't print chown operations during install with verbose flag.
-    let verbosity = Verbosity {
-        groups_only: b.owner_id.is_none(),
-        level: VerbosityLevel::Normal,
-    };
-
-    // Determine the owner and group IDs to be used for chown.
-    let (owner_id, group_id) = if b.owner_id.is_some() || b.group_id.is_some() {
-        (b.owner_id, b.group_id)
-    } else {
+/// The error is returned bare, since a file and a directory created by
+/// `-d` are reported in different words.
+fn chown_optional_user_group(path: &Path, b: &Behavior) -> std::io::Result<()> {
+    if b.owner_id.is_none() && b.group_id.is_none() {
         // No chown operation needed - file ownership comes from process naturally.
         return Ok(());
-    };
-
-    let meta = metadata(path).map_err(InstallError::MetadataFailed)?;
-    let msg = wrap_chown(path, &meta, owner_id, group_id, false, verbosity)
-        .map_err(|e| InstallError::ChownFailed(path.to_path_buf(), e))?;
-    if b.verbose && !msg.is_empty() {
-        writeln!(stdout(), "chown: {msg}")?;
     }
-
-    Ok(())
+    std::os::unix::fs::lchown(path, b.owner_id, b.group_id)
 }
 
 /// Perform backup before overwriting.
@@ -1194,7 +1171,8 @@ fn set_ownership_and_permissions(to: &Path, b: &Behavior) -> UResult<()> {
     // Ownership first, then mode, as GNU does: chown(2) clears setuid/setgid, and
     // a failed chown must not leave a mode carrying them already applied.
     if b.privileged {
-        chown_optional_user_group(to, b)?;
+        chown_optional_user_group(to, b)
+            .map_err(|e| InstallError::ChownFailed(to.to_path_buf(), e))?;
     }
     // Silent the warning as we want to the error message
     mode::chmod(to, b.mode()).map_err(|_| InstallError::ChmodFailed(to.to_path_buf()))?;
