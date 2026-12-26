@@ -8,7 +8,7 @@
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write, stdin, stdout};
+use std::io::{BufRead, BufReader, BufWriter, Write, stdin};
 use std::num::IntErrorKind;
 use std::path::Path;
 use std::str::from_utf8;
@@ -424,7 +424,7 @@ fn write_spaces(output: &mut impl Write, mut n: usize) -> std::io::Result<()> {
 
 fn expand_buf(
     buf: &[u8],
-    output: &mut BufWriter<std::io::Stdout>,
+    output: &mut BufWriter<Box<dyn Write>>,
     tabstops: &[usize],
     options: &Options,
     line: &mut LineState,
@@ -521,45 +521,57 @@ fn expand_buf(
     Ok(())
 }
 
+/// Expand one input onto `output`. A file that cannot be read is reported
+/// here and the next one is tried; only a write error is returned, since
+/// once the output is gone there is no point in reading anything else.
 fn expand_file(
     file: &OsString,
-    output: &mut BufWriter<std::io::Stdout>,
+    output: &mut BufWriter<Box<dyn Write>>,
     options: &Options,
     line: &mut LineState,
 ) -> UResult<()> {
-    let mut input = open(file)?;
+    let mut input = match open(file) {
+        Ok(input) => input,
+        Err(e) => {
+            show!(e);
+            set_exit_code(1);
+            return Ok(());
+        }
+    };
     let ts = options.tabstops.as_ref();
     loop {
         match input.fill_buf() {
             Ok([]) => break,
             Ok(buf) => {
                 expand_buf(buf, output, ts, options, line)
-                    .map_err_context(|| translate!("expand-error-failed-to-write-output"))?;
+                    .map_err_context(|| translate!("expand-error-write-error"))?;
                 let len = buf.len();
                 input.consume(len);
             }
-            Err(e) => return Err(e.map_err_context(|| locale_aware_shell_escape(file))),
+            Err(e) => {
+                show!(e.map_err_context(|| locale_aware_shell_escape(file)));
+                set_exit_code(1);
+                break;
+            }
         }
     }
     Ok(())
 }
 
 fn expand(options: &Options) -> UResult<()> {
-    let mut output = BufWriter::new(stdout());
+    // std's Stdout hides a closed descriptor, so a write to it would succeed.
+    let mut output = BufWriter::new(uucore::io::stdout_line());
     // The files are one stream: a line without a newline at the end of a file
     // goes on in the next one.
     let mut line = LineState { col: 0, init: true };
 
     for file in &options.files {
-        if let Err(e) = expand_file(file, &mut output, options, &mut line) {
-            show!(e);
-            set_exit_code(1);
-        }
+        expand_file(file, &mut output, options, &mut line)?;
     }
     // Flush once at the end
     output
         .flush()
-        .map_err_context(|| translate!("expand-error-failed-to-write-output"))?;
+        .map_err_context(|| translate!("expand-error-write-error"))?;
     Ok(())
 }
 

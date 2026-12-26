@@ -637,3 +637,17 @@ fn test_bidi_directory_name_error() {
         .fails_with_code(1)
         .stderr_contains(format!("expand: {name}: "));
 }
+
+#[cfg(all(unix, not(wasi_runner), not(target_os = "android")))]
+#[test]
+fn test_expand_closed_stdout_is_reported() {
+    // Writing to a closed descriptor must be diagnosed, not taken for success,
+    // and it ends the run rather than being reported once per file.
+    let ts = TestScenario::new(util_name!());
+    ts.fixtures.write("in", "a\tb\n        c\n");
+    ts.cmd("sh")
+        .args(&["-c", r#""$0" expand in in >&-"#])
+        .arg(&ts.bin_path)
+        .fails_with_code(1)
+        .stderr_is("expand: write error: Bad file descriptor\n");
+}

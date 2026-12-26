@@ -6,7 +6,8 @@
 // spell-checker:ignore contenta edgecase behaviour tcaf
 
 use rstest::rstest;
-use uutests::{at_and_ucmd, new_ucmd};
+use uutests::util::TestScenario;
+use uutests::{at_and_ucmd, new_ucmd, util_name};
 
 #[test]
 fn test_invalid_arg() {
@@ -656,4 +657,18 @@ fn test_bidi_directory_name_error() {
         .env("LC_ALL", "C.UTF-8")
         .fails_with_code(1)
         .stderr_contains(format!("unexpand: {name}: "));
+}
+
+#[cfg(all(unix, not(wasi_runner), not(target_os = "android")))]
+#[test]
+fn test_unexpand_closed_stdout_is_reported() {
+    // Writing to a closed descriptor must be diagnosed, not taken for success,
+    // and it ends the run rather than being reported once per file.
+    let ts = TestScenario::new(util_name!());
+    ts.fixtures.write("in", "a\tb\n        c\n");
+    ts.cmd("sh")
+        .args(&["-c", r#""$0" unexpand in in >&-"#])
+        .arg(&ts.bin_path)
+        .fails_with_code(1)
+        .stderr_is("unexpand: write error: Bad file descriptor\n");
 }

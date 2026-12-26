@@ -14,3 +14,5 @@ unexpand-error-tab-size-cannot-be-zero = la taille de tabulation ne peut pas êt
 unexpand-error-tab-size-too-large = l'arrêt de tabulation est trop grand
 unexpand-error-tab-sizes-must-be-ascending = les tailles de tabulation doivent être croissantes
 unexpand-error-is-directory = { $path } : Est un répertoire
+
+unexpand-error-write-error = erreur d'écriture

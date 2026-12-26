@@ -8,7 +8,7 @@
 use clap::{Arg, ArgAction, Command};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Stdin, Stdout, Write, stdin, stdout};
+use std::io::{self, BufRead, BufReader, BufWriter, Stdin, Write, stdin};
 use std::num::IntErrorKind;
 use uucore::char_width::char_info_at;
 use uucore::display::Quotable;
@@ -355,11 +355,11 @@ fn next_tabstop(tab_config: &TabConfig, col: usize) -> Option<usize> {
 }
 
 fn write_tabs(
-    output: &mut BufWriter<Stdout>,
+    output: &mut BufWriter<Box<dyn Write>>,
     tab_config: &TabConfig,
     print_state: &mut PrintState,
     amode: bool,
-) -> UResult<()> {
+) -> io::Result<()> {
     // This conditional establishes the following:
     // We never turn a single space before a non-blank into
     // a tab, unless it's at the start of the line.
@@ -517,12 +517,12 @@ impl PrintState {
 #[allow(clippy::cognitive_complexity)]
 fn unexpand_buf(
     buf: &[u8],
-    output: &mut BufWriter<Stdout>,
+    output: &mut BufWriter<Box<dyn Write>>,
     options: &Options,
     lastcol: usize,
     tab_config: &TabConfig,
     print_state: &mut PrintState,
-) -> UResult<()> {
+) -> io::Result<()> {
     // We can only fast forward if we don't need to calculate col/scol
     if Some(&b'\n') == buf.last() {
         // Fast path: if we're not converting all spaces (-a flag not set)
@@ -688,13 +688,20 @@ fn unexpand_buf(
 
 fn unexpand_file(
     file: &OsString,
-    output: &mut BufWriter<Stdout>,
+    output: &mut BufWriter<Box<dyn Write>>,
     options: &Options,
     lastcol: usize,
     tab_config: &TabConfig,
     line_state: &mut PrintState,
 ) -> UResult<()> {
-    let mut input = open(file)?;
+    let mut input = match open(file) {
+        Ok(input) => input,
+        Err(e) => {
+            show!(e);
+            set_exit_code(1);
+            return Ok(());
+        }
+    };
     // Work on a local copy of the line state, so it can stay in registers
     // while unexpanding, and hand it back when done with this file.
     let mut print_state = std::mem::replace(line_state, PrintState::new());
@@ -715,18 +722,26 @@ fn unexpand_file(
 fn unexpand_input(
     input: &mut impl BufRead,
     file: &OsString,
-    output: &mut BufWriter<Stdout>,
+    output: &mut BufWriter<Box<dyn Write>>,
     options: &Options,
     lastcol: usize,
     tab_config: &TabConfig,
     print_state: &mut PrintState,
 ) -> UResult<()> {
-    while let buf @ [_, ..] = input
-        .fill_buf()
-        .map_err(|e| e.map_err_context(|| locale_aware_shell_escape(file)) as Box<dyn UError>)?
-    {
+    loop {
+        let buf = match input.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => buf,
+            // A file that cannot be read is reported and the next one tried.
+            Err(e) => {
+                show!(e.map_err_context(|| locale_aware_shell_escape(file)));
+                set_exit_code(1);
+                break;
+            }
+        };
         for line in buf.split_inclusive(|b| *b == b'\n') {
-            unexpand_buf(line, output, options, lastcol, tab_config, print_state)?;
+            unexpand_buf(line, output, options, lastcol, tab_config, print_state)
+                .map_err_context(|| translate!("unexpand-error-write-error"))?;
             if let Some(b'\n') = line.last() {
                 print_state.new_line();
             }
@@ -738,7 +753,8 @@ fn unexpand_input(
 }
 
 fn unexpand(options: &Options) -> UResult<()> {
-    let mut output = BufWriter::new(stdout());
+    // std's Stdout hides a closed descriptor, so a write to it would succeed.
+    let mut output = BufWriter::new(uucore::io::stdout_line());
     let tab_config = &options.tab_config;
     let lastcol = if tab_config.tabstops.len() > 1
         && tab_config.increment_size.is_none()
@@ -753,22 +769,22 @@ fn unexpand(options: &Options) -> UResult<()> {
     // newline continues in the next file.
     let mut print_state = PrintState::new();
 
+    // Only a write error comes back from a file, and it ends the run: once
+    // the output is gone there is no point in reading anything else.
     for file in &options.files {
-        if let Err(e) = unexpand_file(
+        unexpand_file(
             file,
             &mut output,
             options,
             lastcol,
             tab_config,
             &mut print_state,
-        ) {
-            show!(e);
-            set_exit_code(1);
-        }
+        )?;
     }
     // write out anything remaining
-    write_tabs(&mut output, tab_config, &mut print_state, options.aflag)?;
-    output.flush()?;
+    write_tabs(&mut output, tab_config, &mut print_state, options.aflag)
+        .and_then(|()| output.flush())
+        .map_err_context(|| translate!("unexpand-error-write-error"))?;
     Ok(())
 }
 
