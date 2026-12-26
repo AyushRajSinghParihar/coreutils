@@ -22,6 +22,10 @@ libc = { workspace = true }
 rand = { workspace = true }
 uucore = { workspace = true, features = ["parser-size"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+uucore = { workspace = true, features = ["parser-size", "safe-traversal"] }
+
 [lints]
 workspace = true
 

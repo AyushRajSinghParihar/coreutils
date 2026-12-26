@@ -10,7 +10,7 @@ use clap::{Arg, ArgAction, Command};
 use libc::S_IWUSR;
 use rand::{RngExt as _, rngs::StdRng, seq::SliceRandom};
 use std::cell::RefCell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +19,8 @@ use uucore::display::Quotable;
 use uucore::error::{FromIo, UResult, USimpleError, UUsageError};
 use uucore::parser::parse_size::parse_size_u64;
 use uucore::parser::shortcut_value_parser::ShortcutValueParser;
+#[cfg(all(unix, not(target_os = "redox")))]
+use uucore::safe_traversal::{DirFd, SymlinkBehavior};
 use uucore::{format_usage, show_error, show_if_err};
 use uucore::{translate, translate_text};
 
@@ -658,7 +660,7 @@ fn wipe_file(
     random_source: Option<&RefCell<File>>,
 ) -> UResult<()> {
     #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
     let WipeOptions {
         n_passes,
@@ -755,26 +757,6 @@ fn wipe_file(
         }
     };
 
-    // If force is true, set file permissions to not-readonly.
-    if force && !is_stdout {
-        let mut perms = metadata.permissions();
-        #[cfg(unix)]
-        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-        {
-            // NOTE: set_readonly(false) makes the file world-writable on Unix.
-            // NOTE: S_IWUSR type is u16 on macOS, i32 on Redox.
-            if (perms.mode() & (S_IWUSR as u32)) == 0 {
-                perms.set_mode(S_IWUSR as u32);
-            }
-        }
-        #[cfg(not(unix))]
-        // TODO: Remove the following once https://github.com/rust-lang/rust-clippy/issues/10477 is resolved.
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        fs::set_permissions(path, perms)
-            .map_err_context(|| translate!("shred-failed-to-set-permissions"))?;
-    }
-
     // Fill up our pass sequence
     let mut pass_sequence = Vec::new();
     if metadata.len() != 0 {
@@ -801,13 +783,20 @@ fn wipe_file(
     }
 
     let total_passes = pass_sequence.len();
-    let mut file = OpenOptions::new()
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err_context(
-            || translate_text!("shred-failed-to-open-for-writing", "file" => display_path.maybe_quote()),
-        )?;
+    let entry = Entry::new(path, is_stdout);
+    let mut file = match entry.open_write(entry.name()) {
+        // With --force, make the file writable and try again.
+        Err(e) if force && !is_stdout && e.kind() == io::ErrorKind::PermissionDenied => {
+            entry
+                .make_writable()
+                .map_err_context(|| translate!("shred-failed-to-set-permissions"))?;
+            entry.open_write(entry.name())
+        }
+        result => result,
+    }
+    .map_err_context(
+        || translate_text!("shred-failed-to-open-for-writing", "file" => display_path.maybe_quote()),
+    )?;
 
     let size = match size {
         Some(size) => size,
@@ -837,7 +826,7 @@ fn wipe_file(
             || translate_text!("shred-error-truncating", "file" => display_path.maybe_quote()),
         )?;
         if !is_stdout {
-            do_remove(path, verbose, remove_method).map_err_context(
+            do_remove(&entry, verbose, remove_method).map_err_context(
                 || translate_text!("shred-failed-to-remove-file", "file" => display_path.maybe_quote()),
             )?;
         }
@@ -890,54 +879,150 @@ fn do_pass(
     Ok(())
 }
 
-/// Repeatedly renames the file with strings of decreasing length (most likely all 0s)
-/// Return the path of the file after its last successful renaming.
-/// Stops at the first failed rename.
-fn wipe_name(orig_path: &Path, verbose: bool, remove_method: RemoveMethod) -> io::Result<PathBuf> {
-    let file_name_len = orig_path.file_name().unwrap().len();
+/// The file being shredded, reached through its directory. The directory is
+/// opened up front, so that every later step acts on that same directory even
+/// if it is moved away and something else put at its path meanwhile.
+struct Entry<'a> {
+    path: &'a Path,
+    #[cfg(all(unix, not(target_os = "redox")))]
+    dir: Option<DirFd>,
+}
 
-    let mut last_path = PathBuf::from(orig_path);
+impl<'a> Entry<'a> {
+    /// `by_path` keeps to plain path operations, as for standard output.
+    fn new(path: &'a Path, by_path: bool) -> Self {
+        #[cfg(not(all(unix, not(target_os = "redox"))))]
+        let _ = by_path;
+        Self {
+            path,
+            #[cfg(all(unix, not(target_os = "redox")))]
+            dir: path.file_name().filter(|_| !by_path).and_then(|_| {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                DirFd::open_anchor(parent.unwrap_or(Path::new("."))).ok()
+            }),
+        }
+    }
+
+    fn name(&self) -> &'a OsStr {
+        self.path.file_name().unwrap_or(self.path.as_os_str())
+    }
+
+    /// The path of `name`, next to the file, for messages and for when the
+    /// directory could not be opened.
+    fn path_of(&self, name: &OsStr) -> PathBuf {
+        if name == self.name() {
+            self.path.to_path_buf()
+        } else {
+            self.path.with_file_name(name)
+        }
+    }
+
+    fn open_write(&self, name: &OsStr) -> io::Result<File> {
+        #[cfg(all(unix, not(target_os = "redox")))]
+        if let Some(dir) = &self.dir {
+            use rustix::fs::{Mode, OFlags, openat};
+            return Ok(openat(dir, name, OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())?.into());
+        }
+        OpenOptions::new().write(true).open(self.path_of(name))
+    }
+
+    /// Give the owner write permission, which is all `--force` asks for.
+    fn make_writable(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        {
+            // NOTE: S_IWUSR type is u16 on macOS, i32 on Redox.
+            let mode = S_IWUSR as u32;
+            #[cfg(not(target_os = "redox"))]
+            if let Some(dir) = &self.dir {
+                return dir.chmod_at(self.name(), mode, SymlinkBehavior::Follow);
+            }
+            let perms = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            fs::set_permissions(self.path, perms)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = fs::metadata(self.path)?.permissions();
+            // TODO: Remove the following once https://github.com/rust-lang/rust-clippy/issues/10477 is resolved.
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(self.path, perms)
+        }
+    }
+
+    fn exists(&self, name: &OsStr) -> bool {
+        #[cfg(all(unix, not(target_os = "redox")))]
+        if let Some(dir) = &self.dir {
+            return dir.stat_at(name, SymlinkBehavior::NoFollow).is_ok();
+        }
+        self.path_of(name).symlink_metadata().is_ok()
+    }
+
+    fn rename(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        #[cfg(all(unix, not(target_os = "redox")))]
+        if let Some(dir) = &self.dir {
+            return Ok(rustix::fs::renameat(dir, from, dir, to)?);
+        }
+        fs::rename(self.path_of(from), self.path_of(to))
+    }
+
+    fn remove(&self, name: &OsStr) -> io::Result<()> {
+        #[cfg(all(unix, not(target_os = "redox")))]
+        if let Some(dir) = &self.dir {
+            return dir.unlink_at(name, false);
+        }
+        fs::remove_file(self.path_of(name))
+    }
+}
+
+/// Repeatedly renames the file with strings of decreasing length (most likely all 0s)
+/// Return the name of the file after its last successful renaming.
+/// Stops at the first failed rename.
+fn wipe_name(entry: &Entry, verbose: bool, remove_method: RemoveMethod) -> io::Result<OsString> {
+    let file_name_len = entry.name().len();
+
+    let mut last_name = entry.name().to_os_string();
 
     for length in (1..=file_name_len).rev() {
         // Try all filenames of a given length.
         // If every possible filename already exists, just reduce the length and try again
         for name in FilenameIter::new(length) {
-            let new_path = orig_path.with_file_name(name);
+            let name = OsString::from(name);
             // We don't want the filename to already exist (don't overwrite)
             // If it does, find another name that doesn't
-            if new_path.exists() {
+            if entry.exists(&name) {
                 continue;
             }
-            match fs::rename(&last_path, &new_path) {
+            match entry.rename(&last_name, &name) {
                 Ok(()) => {
                     if verbose {
                         show_error!(
                             "{}: {} {}",
-                            last_path.maybe_quote().to_string(),
+                            entry.path_of(&last_name).maybe_quote().to_string(),
                             translate!("shred-renamed-to"),
-                            new_path.display().to_string()
+                            entry.path_of(&name).display().to_string()
                         );
                     }
 
                     if remove_method == RemoveMethod::WipeSync {
                         // Sync every file rename
-                        let new_file = OpenOptions::new().write(true).open(new_path.clone())?;
-                        new_file.sync_all()?;
+                        entry.open_write(&name)?.sync_all()?;
                     }
 
-                    last_path = new_path;
+                    last_name = name;
                     break;
                 }
                 // Ignore the error and stop here: the unlink in do_remove reports it
-                Err(_) => return Ok(last_path),
+                Err(_) => return Ok(last_name),
             }
         }
     }
 
-    Ok(last_path)
+    Ok(last_name)
 }
 
-fn do_remove(path: &Path, verbose: bool, remove_method: RemoveMethod) -> Result<(), io::Error> {
+fn do_remove(entry: &Entry, verbose: bool, remove_method: RemoveMethod) -> Result<(), io::Error> {
+    let path = entry.path;
     if verbose {
         show_error!(
             "{}",
@@ -945,13 +1030,13 @@ fn do_remove(path: &Path, verbose: bool, remove_method: RemoveMethod) -> Result<
         );
     }
 
-    let remove_path = if remove_method == RemoveMethod::Unlink {
-        path.to_path_buf()
+    let remove_name = if remove_method == RemoveMethod::Unlink {
+        entry.name().to_os_string()
     } else {
-        wipe_name(path, verbose, remove_method)?
+        wipe_name(entry, verbose, remove_method)?
     };
 
-    fs::remove_file(remove_path)?;
+    entry.remove(&remove_name)?;
 
     if verbose {
         show_error!(

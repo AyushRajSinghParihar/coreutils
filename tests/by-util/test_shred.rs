@@ -869,3 +869,126 @@ fn test_remove_reports_truncate_failure() {
     );
     assert!(at.file_exists("notes.txt"));
 }
+
+/// GNU `tests/shred/unlink-race.sh`: once the directory has been moved away
+/// and another put at its path, `-u` still removes the file it shredded.
+#[test]
+#[cfg(unix)]
+#[cfg(not(wasi_runner))]
+fn test_remove_follows_the_moved_directory() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+    at.mkfifo("fifo");
+    at.mkdir("d1");
+    at.mkdir("d2");
+    at.write("d1/f", "deleted\n");
+    at.write("d2/f", "saved\n");
+
+    let mut child = Command::new(&ts.bin_path)
+        .current_dir(at.as_string())
+        .args([
+            "shred",
+            "-v",
+            "-x",
+            "-n1",
+            "-u",
+            "--random-source=fifo",
+            "d1/f",
+        ])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The pass blocks on the random source until it is written to.
+    let mut fifo = std::fs::OpenOptions::new()
+        .write(true)
+        .open(at.plus("fifo"))
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&seen).ends_with("pass 1/1 (random)...\n") {
+        assert!(Instant::now() < deadline, "shred did not start its pass");
+        let mut byte = [0];
+        assert_eq!(std::io::Read::read(&mut stderr, &mut byte).unwrap(), 1);
+        seen.push(byte[0]);
+    }
+
+    at.rename("d1", "d1.orig");
+    at.symlink_dir("d2", "d1");
+    fifo.write_all(&[0; 8]).unwrap();
+    drop(fifo);
+
+    assert!(child.wait().unwrap().success());
+    assert_eq!(at.read("d2/f"), "saved\n");
+    assert!(!at.file_exists("d1.orig/f"));
+}
+
+/// GNU `tests/shred/chmod-race.sh`: `-f` makes writable the file it failed
+/// to open, even if its directory has been replaced meanwhile.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg(not(wasi_runner))]
+fn test_force_chmods_the_file_it_failed_to_open() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mode =
+        |at: &uutests::util::AtPath, path: &str| at.metadata(path).permissions().mode() & 0o777;
+    // Stop at the first failed open, before shred reacts to it.
+    let inject = "inject=open,openat,openat2:error=EACCES:signal=SIGSTOP:when=1";
+    let strace = |args: &[&str]| {
+        let mut cmd = Command::new("strace");
+        cmd.args(["--quiet=all", "-P", "d1/f", "-P", "f", "-e", inject])
+            .args(args);
+        cmd
+    };
+    if !strace(&["-o", "/dev/null", "true"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        eprintln!("Skipping: strace fault injection is unavailable");
+        return;
+    }
+
+    let ts = TestScenario::new(util_name!());
+    let at = &ts.fixtures;
+    at.mkdir("d1");
+    at.mkdir("d2");
+    at.write("d1/f", "shred\n");
+    at.write("d2/f", "saved\n");
+    at.set_mode("d1/f", 0o400);
+    at.set_mode("d2/f", 0o400);
+
+    let bin = ts.bin_path.to_str().unwrap();
+    let mut child = strace(&["-o", "trace", "sh", "-c"])
+        .arg(r#"echo $$ >pid && exec "$0" shred -f -n0 -z d1/f"#)
+        .arg(bin)
+        .current_dir(at.as_string())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(at.file_exists("trace") && at.read("trace").contains("stopped by SIGSTOP")) {
+        assert!(Instant::now() < deadline, "shred did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    at.rename("d1", "d1.orig");
+    at.symlink_dir("d2", "d1");
+    Command::new("kill")
+        .args(["-CONT", at.read("pid").trim()])
+        .status()
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(mode(at, "d1.orig/f"), 0o200);
+    assert_eq!(mode(at, "d2/f"), 0o400);
+    assert_eq!(at.read("d2/f"), "saved\n");
+}
