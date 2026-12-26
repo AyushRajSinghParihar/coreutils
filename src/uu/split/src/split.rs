@@ -843,6 +843,29 @@ struct OutFile {
     filename: OsString,
     maybe_writer: Option<Writer>,
     is_new: bool,
+    /// The file this output was created as, to make sure that reopening it
+    /// later does not write into whatever has been put at its name since.
+    #[cfg(not(target_os = "wasi"))]
+    identity: Option<uucore::fs::FileInformation>,
+}
+
+impl OutFile {
+    /// Take on `writer`, just opened for this output.
+    fn opened(&mut self, writer: Writer) -> UResult<&mut Writer> {
+        #[cfg(not(target_os = "wasi"))]
+        if let Writer::File(file) = &writer {
+            let info = uucore::fs::FileInformation::from_file(file).ok();
+            if self.is_new {
+                self.identity = info;
+            } else if self.identity.is_some() && info != self.identity {
+                return Err(USimpleError::new(
+                    1,
+                    translate!("split-error-file-replaced", "file" => self.filename.quote()),
+                ));
+            }
+        }
+        Ok(self.maybe_writer.insert(writer))
+    }
 }
 
 /// A set of output files
@@ -887,30 +910,33 @@ impl ManageOutFiles for OutFiles {
             let filename = filename_iterator.next().ok_or_else(|| {
                 USimpleError::new(1, translate!("split-error-output-file-suffixes-exhausted"))
             })?;
-            let maybe_writer = if is_writer_optional {
-                None
-            } else {
-                let instantiated = settings.instantiate_current_writer(&filename, true);
+            let mut out_file = OutFile {
+                filename,
+                maybe_writer: None,
+                is_new: true,
+                #[cfg(not(target_os = "wasi"))]
+                identity: None,
+            };
+            if !is_writer_optional {
+                let instantiated = settings.instantiate_current_writer(&out_file.filename, true);
                 // If there was an error instantiating the writer for a file,
                 // it could be due to hitting the system limit of open files,
-                // so record it as None and let [`get_writer`] function handle closing/re-opening
+                // so leave it unopened and let [`get_writer`] function handle closing/re-opening
                 // of writers as needed within system limits.
                 // However, for `--filter` child process writers - propagate the error,
                 // as working around system limits of open files for child shell processes
                 // is currently not supported (same as in GNU)
                 match instantiated {
-                    Ok(writer) => Some(writer),
-                    Err(e) if settings.filter.is_some() => {
+                    Ok(writer) => {
+                        out_file.opened(writer)?;
+                    }
+                    Err(e) if settings.filter.is_some() || !platform::is_descriptor_limit(&e) => {
                         return Err(e.into());
                     }
-                    Err(_) => None,
+                    Err(_) => {}
                 }
-            };
-            out_files.push(OutFile {
-                filename,
-                maybe_writer,
-                is_new: true,
-            });
+            }
+            out_files.push(out_file);
         }
         Ok(out_files)
     }
@@ -927,14 +953,15 @@ impl ManageOutFiles for OutFiles {
             let file_to_open_is_new = self[idx].is_new;
             let maybe_writer =
                 settings.instantiate_current_writer(filename_to_open, file_to_open_is_new);
-            if let Ok(writer) = maybe_writer {
-                self[idx].maybe_writer = Some(writer);
-                return Ok(self[idx].maybe_writer.as_mut().unwrap());
-            }
+            let err = match maybe_writer {
+                Ok(writer) => return self[idx].opened(writer),
+                Err(err) => err,
+            };
 
-            if settings.filter.is_some() {
-                // Propagate error if in `--filter` mode
-                return Err(maybe_writer.err().unwrap().into());
+            // Propagate error if in `--filter` mode, or if closing another
+            // output cannot help.
+            if settings.filter.is_some() || !platform::is_descriptor_limit(&err) {
+                return Err(err.into());
             }
 
             // Could have hit system limit for open files.
@@ -958,7 +985,7 @@ impl ManageOutFiles for OutFiles {
                 "{}",
                 translate!("split-error-file-descriptor-limit", "count" => count)
             );
-            return Err(maybe_writer.err().unwrap().into());
+            return Err(err.into());
         }
     }
 

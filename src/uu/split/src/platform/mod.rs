@@ -26,8 +26,31 @@ mod wasi;
 
 fn open_file_error(filename: &std::ffi::OsStr, e: std::io::Error) -> std::io::Error {
     use uucore::display::Quotable;
+    // Running out of descriptors is handled by closing another output and
+    // trying again, so that error has to stay recognizable.
+    if is_descriptor_limit(&e) {
+        return e;
+    }
     let e = uucore::error::strip_errno(&e);
-    std::io::Error::other(format!("{}: {e}", filename.quote()))
+    std::io::Error::other(format!("{}: {e}", filename.maybe_quote()))
+}
+
+/// Whether `e` may just mean that too many files are open, in which case
+/// closing one of the outputs and trying again can help.
+pub fn is_descriptor_limit(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            e.raw_os_error(),
+            Some(uucore::libc::EMFILE | uucore::libc::ENFILE)
+        )
+    }
+    // Without a reliable way to tell, any failure might be the limit.
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        true
+    }
 }
 
 // todo: add .as_fd for std::io::copy's specialization for --bytes

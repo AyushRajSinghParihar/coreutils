@@ -2650,7 +2650,7 @@ fn test_split_directory_already_exists() {
             .pipe_in("data\n")
             .fails_with_code(1)
             .no_stdout()
-            .stderr_is("split: 'xaa': Is a directory\n");
+            .stderr_is("split: xaa: Is a directory\n");
         assert!(at.plus("xaa").is_dir());
         assert!(!at.plus("xab").exists());
     }
@@ -2908,4 +2908,55 @@ fn test_number_by_lines_appended_bytes_discarded() {
 
     assert_eq!(String::from_utf8(xaa).unwrap(), "one\n");
     assert_eq!(String::from_utf8(xab).unwrap(), "two\n");
+}
+
+/// GNU `tests/split/reopen-race.sh`: an output that has to be reopened,
+/// because too many are open at once, must be the one split created.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reopen_does_not_follow_a_replaced_output() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    for (dest, error) in [
+        (
+            "target",
+            "split: 'xaa' was replaced while writing; aborting\n",
+        ),
+        ("missing", "split: xaa: No such file or directory\n"),
+    ] {
+        let ts = TestScenario::new(util_name!());
+        let at = &ts.fixtures;
+        at.write("target", "a\n");
+
+        // With so few descriptors, split has to close xaa and reopen it.
+        let mut child = Command::new("sh")
+            .current_dir(at.as_string())
+            .args(["-c", r#"ulimit -n 20 && exec "$0" split -n r/30"#])
+            .arg(&ts.bin_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"1\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !at.file_exists("xaa") {
+            assert!(Instant::now() < deadline, "split did not create xaa");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        at.remove("xaa");
+        at.symlink_file(dest, "xaa");
+        let rest: String = (2..=61).map(|i| format!("{i}\n")).collect();
+        // split may be gone before it has read everything.
+        let _ = stdin.write_all(rest.as_bytes());
+        drop(stdin);
+
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&output.stderr), error);
+        assert_eq!(at.read("target"), "a\n");
+    }
 }
