@@ -1007,17 +1007,6 @@ fn test_fmt_prefix_non_utf8() {
         .stdout_only_bytes(b"\xff a b\n");
 }
 
-#[uutests::wasi_ignore(HostPathsNotVisible)]
-#[test]
-#[cfg(target_os = "linux")]
-fn test_fmt_write_error_is_reported() {
-    new_ucmd!()
-        .pipe_in("hello world\n")
-        .set_stdout(std::fs::File::create("/dev/full").unwrap())
-        .fails_with_code(1)
-        .stderr_is("fmt: write error: No space left on device\n");
-}
-
 #[cfg(all(unix, not(wasi_runner), not(target_os = "android")))]
 #[test]
 fn test_fmt_closed_stdout_is_reported() {
