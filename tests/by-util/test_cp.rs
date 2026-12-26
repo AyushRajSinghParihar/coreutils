@@ -10238,3 +10238,56 @@ fn test_recursive_copy_unwritable_destination_keeps_error_context() {
     assert_eq!(at.read("dest/source/blocked"), "keep contents");
     assert_eq!(at.read("dest/source/readable"), "copied");
 }
+
+#[rstest]
+#[case::simple(&["-rb", "d", "file"], "file~")]
+#[case::archive(&["-ab", "d", "file"], "file~")]
+#[case::numbered(&["-r", "--backup=numbered", "d", "file"], "file.~1~")]
+#[case::suffix(&["-rb", "-S", ".bak", "d", "file"], "file.bak")]
+#[case::no_target_dir(&["-rbT", "d", "file"], "file~")]
+fn test_cp_backup_non_directory_replaced_by_directory(#[case] args: &[&str], #[case] backup: &str) {
+    // A backup moves the non-directory out of the way, as GNU does.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("d");
+    at.touch("d/x");
+    at.write("file", "data");
+
+    ucmd.args(args).succeeds().no_output();
+
+    assert!(at.dir_exists("file"));
+    assert!(at.file_exists("file/x"));
+    assert_eq!(at.read(backup), "data");
+}
+
+#[test]
+fn test_cp_backup_non_directory_nested() {
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir_all("s/sub");
+    at.mkdir_all("t/s");
+    at.write("t/s/sub", "data");
+
+    ucmd.args(&["-rb", "s", "t"]).succeeds().no_output();
+
+    assert!(at.dir_exists("t/s/sub"));
+    assert_eq!(at.read("t/s/sub~"), "data");
+}
+
+#[rstest]
+#[case::no_backup(&["-r", "d", "file"], "d")]
+#[case::backup_none(&["-r", "--backup=none", "d", "file"], "d")]
+#[case::dot(&["-ab", "d/.", "file"], "d/.")]
+#[case::dot_slash(&["-rb", "d/./", "file"], "d/./")]
+fn test_cp_non_directory_not_replaced_by_directory(#[case] args: &[&str], #[case] source: &str) {
+    // Without a backup, or when the source stands for a directory's
+    // contents, the non-directory is left alone.
+    let (at, mut ucmd) = at_and_ucmd!();
+    at.mkdir("d");
+    at.write("file", "data");
+
+    ucmd.args(args).fails_with_code(1).stderr_only(format!(
+        "cp: cannot overwrite non-directory 'file' with directory '{source}'\n"
+    ));
+
+    assert_eq!(at.read("file"), "data");
+    assert!(!at.file_exists("file~"));
+}

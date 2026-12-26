@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf, StripPrefixError};
 
 use crate::CopyProgress;
+use uucore::backup_control::{self, backup_would_destroy_source};
 use uucore::display::Quotable;
 use uucore::error::set_exit_code;
 use uucore::fs::{
@@ -34,6 +35,36 @@ use crate::{
     CopyMode, CopyResult, CpError, Options, aligned_ancestors, copy_attributes, copy_file,
     create_parent_dirs, parents_destination, print_verbose_output, set_parent_dirs_attributes,
 };
+
+/// Deal with a non-directory that is where the directory `source` is to be
+/// copied. With a backup requested it is backed up out of the way, as GNU
+/// does; otherwise it is refused. A source ending in `.` or `..` stands for
+/// the contents of a directory rather than the directory itself, so it never
+/// replaces anything.
+fn make_way_for_directory(dest: &Path, source: &Path, options: &Options) -> CopyResult<()> {
+    let names_contents = source
+        .to_string_lossy()
+        .rsplit(std::path::is_separator)
+        .find(|part| !part.is_empty())
+        .is_some_and(|part| part == "." || part == "..");
+    let backup_path = if names_contents {
+        None
+    } else {
+        backup_control::get_backup_path(options.backup, dest, &options.backup_suffix)
+    };
+    let Some(backup_path) = backup_path else {
+        return Err(CpError::CannotOverwriteNonDirectory(
+            dest.to_path_buf(),
+            source.to_path_buf(),
+        ));
+    };
+    if backup_would_destroy_source(source, dest, &options.backup_suffix, options.backup, true) {
+        return Err(translate!("cp-error-backing-up-destroy-source", "dest" => dest.quote(), "source" => source.quote())
+            .into());
+    }
+    fs::rename(dest, backup_path)?;
+    Ok(())
+}
 
 /// Represents a directory that needs permission fixup after copying its contents.
 struct DirNeedingPermissions {
@@ -268,10 +299,7 @@ fn copy_direntry(
         // symlink at the destination as the non-directory it is.
         let dest = &entry.local_to_target;
         if dest.is_symlink() || (dest.exists() && !dest.is_dir()) {
-            return Err(CpError::CannotOverwriteNonDirectory(
-                dest.clone(),
-                entry.source_relative.clone(),
-            ));
+            make_way_for_directory(dest, &entry.source_relative, options)?;
         }
         if !dest.exists() {
             build_dir(dest, false, options, Some(&entry.source_absolute))?;
@@ -383,10 +411,7 @@ pub(crate) fn copy_directory(
     // does not lead to a directory: a dangling one would be followed and
     // its target created.
     if target.symlink_metadata().is_ok() && !target.is_dir() {
-        return Err(CpError::CannotOverwriteNonDirectory(
-            target.to_path_buf(),
-            root.to_path_buf(),
-        ));
+        make_way_for_directory(target, root, options)?;
     }
 
     // If in `--parents` mode, create all the necessary ancestor directories.
