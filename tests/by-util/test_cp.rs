@@ -10063,6 +10063,79 @@ fn test_cp_p_preserves_posix_acls() {
     );
 }
 
+/// GNU `tests/cp/acl.sh`: with `-p`, a source without ACLs gives a copy
+/// without them, not one keeping the ACL the destination had before or was
+/// given by its directory's default ACL.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(wasi_runner, ignore = "WASI: ACL/xattr syscalls are not implemented")]
+fn test_cp_p_drops_acls_the_source_does_not_have() {
+    use std::os::unix::fs::PermissionsExt;
+    use uucore::fsxattr::{apply_xattrs, retrieve_xattrs};
+
+    const ACCESS: &str = "system.posix_acl_access";
+    const DEFAULT: &str = "system.posix_acl_default";
+    // A user:bin:rw- entry in the kernel's binary form of a POSIX ACL:
+    // version 2, then (tag, permissions, id) entries.
+    let acl = |rw: u16| {
+        let mut value = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01u16, rw, u32::MAX),
+            (0x02, rw, 2),
+            (0x04, 4, u32::MAX),
+            (0x10, rw, u32::MAX),
+            (0x20, 4, u32::MAX),
+        ] {
+            value.extend(tag.to_le_bytes());
+            value.extend(perm.to_le_bytes());
+            value.extend(id.to_le_bytes());
+        }
+        value
+    };
+    let scene = TestScenario::new(util_name!());
+    let at = &scene.fixtures;
+    let set = |path: &str, name: &str, value: Vec<u8>| {
+        apply_xattrs(
+            at.plus(path),
+            FromIterator::from_iter([(OsString::from(name), value)]),
+        )
+    };
+    let acls = |path: &str| {
+        let mut names: Vec<_> = retrieve_xattrs(at.plus(path))
+            .unwrap()
+            .into_keys()
+            .filter(|name| name.to_string_lossy().starts_with("system.posix_acl_"))
+            .collect();
+        names.sort();
+        names
+    };
+
+    at.mkdir_all("a/dir");
+    at.mkdir("b");
+    at.mkdir("c");
+    at.touch("a/file");
+    at.touch("c/file");
+    if set("c/file", ACCESS, acl(6)).is_err() || set("b", DEFAULT, acl(7)).is_err() {
+        println!("test skipped: the filesystem does not take POSIX ACLs");
+        return;
+    }
+
+    // The destination had an ACL.
+    scene.ucmd().args(&["-p", "a/file", "c/"]).succeeds();
+    assert!(acls("c/file").is_empty(), "{:?}", acls("c/file"));
+    // The destination would get its directory's default ACL.
+    scene.ucmd().args(&["-p", "a/file", "b/"]).succeeds();
+    assert!(acls("b/file").is_empty(), "{:?}", acls("b/file"));
+    scene.ucmd().args(&["-rp", "a/dir", "b/"]).succeeds();
+    assert!(acls("b/dir").is_empty(), "{:?}", acls("b/dir"));
+    let mode = |path: &str| at.metadata(path).permissions().mode();
+    assert_eq!(mode("b/dir"), mode("a/dir"));
+
+    // Without -p, the default ACL still applies, as in GNU.
+    scene.ucmd().args(&["a/file", "b/plain"]).succeeds();
+    assert_eq!(acls("b/plain"), [OsString::from(ACCESS)]);
+}
+
 // `cp -r` without -p only copies the mode bits of the directories it
 // creates, like GNU; it must not copy their access or default ACLs.
 // `cp -rp` preserves them, as ACLs are part of the mode.
